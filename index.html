@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#090B12">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" href="./move-icon-192.png">
-<link rel="apple-touch-icon" href="./move-icon-192.png"><title>MOVE by A1SC</title>
+<link rel="apple-touch-icon" href="./move-icon-192.png"><title>MOVE by A1SC · v1.5.0-dev.2</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#090B12;color:#fff;font-family:Arial,Helvetica,sans-serif}
@@ -132,8 +132,7 @@ button:disabled{opacity:.4}
 #partner #ghostRideSelect{padding:10px!important;margin:7px 0!important}
 @media(max-height:740px){#partner #ghostRouteMap,#partner #ghostRouteFallback svg{height:30dvh}}
 </style>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
-<script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<!-- Optional street maps are loaded only when Ghost is opened. Ride recording has no external script dependency. -->
 </head>
 <body>
 <main class="app">
@@ -143,6 +142,7 @@ button:disabled{opacity:.4}
 </div>
 <div class="headerActions"><button class="homeBtn" id="trainLabHome" type="button" aria-label="Home — Train Lab">⌂ Home</button><span class="status" id="status" aria-hidden="true">READY</span></div>
 </header>
+<p id="rideProtection" class="note hidden" role="status" style="margin:4px 0 10px;padding:9px 11px;border:1px solid #52646e;border-radius:10px"></p>
 
 <section id="ride">
 <div class="speed">
@@ -185,7 +185,9 @@ button:disabled{opacity:.4}
 </div>
 
 <p class="note" id="message">GPS inactive. Press Start Ride.</p>
-<p class="note">Testing version. Keep MOVE visible while recording. Elevation gain is experimental. Finished rides are saved in this browser; export GPX files for backup.</p>
+<p class="note hidden" id="screenStatus"></p>
+<p class="note" id="moveVersion">v1.5.0-dev.2</p>
+<p class="note">Testing version. Keep MOVE visible during a ride. Ride recording does not use internet; street maps do. Elevation gain is experimental. Export GPX files for backup.</p>
 </section>
 
 <section id="history" class="hidden">
@@ -269,8 +271,8 @@ function translateRideStatic(){
   ["DISTANCE","DISTANCIA"],
   ["Total elapsed time","Tiempo total transcurrido"],
   ["GPS accuracy","Precisión GPS"],
-  ["Testing version. Keep MOVE visible while recording. Elevation gain is experimental. Finished rides are saved in this browser; export GPX files for backup.",
-   "Versión de prueba. Mantén MOVE visible durante la grabación. El desnivel positivo es experimental. Las rodadas finalizadas se guardan en este navegador; exporta archivos GPX como respaldo."]
+  ["Testing version. Keep MOVE visible during a ride. Ride recording does not use internet; street maps do. Elevation gain is experimental. Export GPX files for backup.",
+   "Versión de prueba. Mantén MOVE visible durante la rodada. La grabación no usa internet; los mapas de calles sí. El desnivel positivo es experimental. Exporta archivos GPX como respaldo."]
  ]);
  if(MOVE_RIDE_ES){
   ride.querySelectorAll(".label, .secondary span, p.note:not(#message)").forEach(el=>{
@@ -357,7 +359,11 @@ let units="metric";
 let state="ready";
 let watchId=null;
 let session=0;
-let startedAt=0,finishedAt=0,lastTick=Date.now();
+const GPS_FIX_GAP=12000,GPS_WATCH_SILENCE=25000;
+let gpsHealth="idle",gpsWatchSince=0,gpsLastCallback=0,gpsRetryAt=0,gpsFailures=0;
+let gpsPermissionBlocked=false,gpsPermissionQuery=false,gpsPermissionCheckAt=0;
+let lastAcceptedTimestamp=0;
+let startedAt=0,finishedAt=0;
 let ridingMs=0,distanceM=0,gainM=0;
 let currentKmh=0,moving=false;
 let lastFix=null,lastFixAt=0,lastReceivedAt=0;
@@ -367,45 +373,141 @@ let altitudeSamples=[],climbAnchor=null;
 const STORE_KEY="a1sc_move_rides_v1";
 let route=[],routeBreak=true,selectedRideId=null;
 let storageAvailable=true;
+// Phase 1: separate, versioned draft; finished history keeps its original key/schema.
+const ACTIVE_KEY="a1sc_move_active_ride_v1";
+const CHECKPOINT_MS=5000;
+let activeRideId=null, expectedDraft=null, lastCheckpoint=0;
+let recoveredAt=0, pendingEnd=0, draftConflict=false;
+function protectionNotice(en,es){
+ const el=$("rideProtection");
+ el.textContent=rideText(en,es);
+ el.classList.toggle("hidden",!en);
+}
+function elapsedAt(now=Date.now()){
+ return state==="ready"?0:Math.max(0,(state==="finished"?finishedAt:pendingEnd||recoveredAt||now)-startedAt);
+}
+function strictRides(){
+ const raw=localStorage.getItem(STORE_KEY);
+ const rides=raw===null?[]:JSON.parse(raw);
+ if(!Array.isArray(rides))throw new Error("Invalid ride history");
+ return rides;
+}
+function validDraft(d){
+ return d&&d.schema===1&&typeof d.id==="string"&&d.id.length>0&&
+  [d.start,d.savedAt,d.ridingMs,d.distanceM,d.gainM].every(v=>Number.isFinite(v)&&v>=0)&&
+  d.start>0&&d.savedAt>=d.start&&["riding","paused"].includes(d.state)&&
+  ["metric","imperial"].includes(d.units)&&Array.isArray(d.route)&&d.route.length<=25000&&
+  d.route.every(p=>p&&Number.isFinite(p.lat)&&Math.abs(p.lat)<=90&&Number.isFinite(p.lon)&&Math.abs(p.lon)<=180&&Number.isFinite(p.t))&&
+  (d.pendingEnd===0||(Number.isFinite(d.pendingEnd)&&d.pendingEnd>=d.start&&d.pendingEnd<=d.savedAt));
+}
+function conflictStop(){
+ draftConflict=true;
+ if(rideIsActive()){
+  state="paused";routeBreak=true;stopTracking();releaseRideWakeLock();
+ }
+ protectionNotice("Another MOVE window changed the recovery record. Reload this window before continuing; this copy cannot overwrite it.","Otra ventana de MOVE cambió el registro de recuperación. Recarga esta ventana antes de continuar; esta copia no puede sobrescribirlo.");
+ render();
+}
+function checkpoint(force=false){
+ if(!rideIsActive()||!activeRideId||draftConflict)return false;
+ if(!force&&(recoveredAt||pendingEnd||Date.now()-lastCheckpoint<CHECKPOINT_MS))return true;
+ try{
+  if(localStorage.getItem(ACTIVE_KEY)!==expectedDraft){conflictStop();return false;}
+  const now=Math.max(startedAt,Date.now());
+  const savedAt=pendingEnd||recoveredAt||now;
+  const draft=JSON.stringify({schema:1,id:activeRideId,start:startedAt,savedAt,
+   state,units,ridingMs,distanceM,gainM,route,pendingEnd});
+  localStorage.setItem(ACTIVE_KEY,draft);
+  expectedDraft=draft;lastCheckpoint=now;
+  if(pendingEnd)protectionNotice("Ride checkpoint saved. Press Finish to retry saving to History.","Respaldo guardado. Pulsa Finalizar para reintentar guardar en Historial.");
+  else if(recoveredAt)protectionNotice("Ride recovered. Resume to continue or Finish to save the recorded portion.","Rodada recuperada. Reanuda para continuar o Finaliza para guardar lo registrado.");
+  else protectionNotice("","");
+  return true;
+ }catch(e){
+  lastCheckpoint=Date.now();
+  protectionNotice("Ride backup failed. Storage may be full or unavailable. Keep MOVE open and try Finish.","Falló el respaldo de la rodada. El almacenamiento puede estar lleno o no disponible. Mantén MOVE abierto e intenta Finalizar.");
+  return false;
+ }
+}
+function restoreDraft(){
+ try{
+  expectedDraft=localStorage.getItem(ACTIVE_KEY);
+  if(expectedDraft===null)return;
+  const d=JSON.parse(expectedDraft);
+  if(!validDraft(d))throw new Error("Invalid recovery record");
+  // History write may have succeeded before the draft could be removed.
+  let alreadySaved=false;
+  try{alreadySaved=strictRides().some(r=>r.id===d.id);}catch(e){}
+  if(alreadySaved){
+   localStorage.removeItem(ACTIVE_KEY);expectedDraft=null;return;
+  }
+  activeRideId=d.id;startedAt=d.start;finishedAt=0;
+  ridingMs=d.ridingMs;distanceM=d.distanceM;gainM=d.gainM;
+  route=d.route;units=d.units;state="paused";routeBreak=true;
+  recoveredAt=d.savedAt;pendingEnd=d.pendingEnd;
+  clearMotion();
+  $("message").textContent=rideText("Interrupted ride recovered. GPS is paused.","Rodada interrumpida recuperada. GPS en pausa.");
+  protectionNotice("Ride recovered. Resume to continue or Finish to save the recorded portion.","Rodada recuperada. Reanuda para continuar o Finaliza para guardar lo registrado.");
+  if(pendingEnd)protectionNotice("Unfinished save recovered. Press Finish to save to History.","Guardado pendiente recuperado. Pulsa Finalizar para guardar en Historial.");
+ }catch(e){
+  draftConflict=true;
+  protectionNotice("Recovery data could not be read. It has not been overwritten. New rides are blocked to protect it.","No se pudieron leer los datos de recuperación. No se sobrescribieron. Se bloquearon nuevas rodadas para protegerlos.");
+ }
+}
+function removeSavedDraft(){
+ try{
+  if(localStorage.getItem(ACTIVE_KEY)===expectedDraft)localStorage.removeItem(ACTIVE_KEY);
+  expectedDraft=null;activeRideId=null;
+ }catch(e){
+  // On next load, the matching History ID prevents duplicate saves.
+  protectionNotice("Ride saved to History. Recovery cleanup will be retried on reload.","Rodada guardada en Historial. Se reintentará limpiar el respaldo al recargar.");
+ }
+}
+window.addEventListener("storage",e=>{
+ if(e.key===ACTIVE_KEY&&e.newValue!==expectedDraft&&rideIsActive())conflictStop();
+});
 
-// Keep the display awake during an active ride (including manual/auto-pause).
-// Browsers may release the lock when the page is hidden or the battery is low.
-let rideWakeLock=null;
-let wakeRequestPending=false;
+// Screen wake lock: retry while a ride is active and the document is visible.
+// A screen lock is not a background location service.
+let rideWakeLock=null,wakeRequestPending=false,wakeNextAttempt=0,wakeGeneration=0;
 const rideIsActive=()=>state==="riding"||state==="paused";
+const wakeWanted=()=>rideIsActive()&&!recoveredAt&&!pendingEnd&&!draftConflict&&document.visibilityState==="visible";
+function screenNotice(en="",es=""){
+ const el=$("screenStatus");el.textContent=rideText(en,es);el.classList.toggle("hidden",!en);
+}
 async function requestRideWakeLock(){
- if(!rideIsActive()||document.visibilityState!=="visible"||
-    !("wakeLock" in navigator)||rideWakeLock||wakeRequestPending)return;
- wakeRequestPending=true;
+ if(!wakeWanted()||rideWakeLock||wakeRequestPending||Date.now()<wakeNextAttempt)return;
+ if(!navigator.wakeLock){screenNotice("Automatic screen wake lock is unavailable on this device.","El bloqueo automático de pantalla activa no está disponible en este dispositivo.");return;}
+ const generation=wakeGeneration;
+ wakeRequestPending=true;wakeNextAttempt=Date.now()+5000;
  try{
   const lock=await navigator.wakeLock.request("screen");
-  if(!rideIsActive()||document.visibilityState!=="visible"){
-   await lock.release();
-   return;
-  }
-  rideWakeLock=lock;
+  if(generation!==wakeGeneration||!wakeWanted()||lock.released){await lock.release();return;}
+  rideWakeLock=lock;screenNotice();
   lock.addEventListener("release",()=>{
-   if(rideWakeLock===lock)rideWakeLock=null;
+   if(rideWakeLock===lock){rideWakeLock=null;if(wakeWanted())screenNotice("Restoring screen wake lock…","Restableciendo pantalla activa…");}
   });
  }catch(err){
-  // Unsupported/restricted devices continue recording without a wake lock.
-  console.debug("MOVE screen wake lock unavailable:",err);
+  if(wakeWanted()&&generation===wakeGeneration)screenNotice("Screen wake lock unavailable; MOVE will retry automatically.","No se pudo mantener la pantalla activa; MOVE reintentará automáticamente.");
  }finally{wakeRequestPending=false;}
 }
 function releaseRideWakeLock(){
- const lock=rideWakeLock;
- rideWakeLock=null;
+ wakeGeneration++;wakeNextAttempt=0;
+ const lock=rideWakeLock;rideWakeLock=null;
  if(lock)lock.release().catch(()=>{});
+ screenNotice();
 }
 document.addEventListener("visibilitychange",()=>{
- if(document.visibilityState==="visible"&&rideIsActive())requestRideWakeLock();
+ if(document.visibilityState==="visible"){
+  wakeNextAttempt=0;requestRideWakeLock();maintainGPS();
+ }else if(rideIsActive())checkpoint(true);
 });
-window.addEventListener("pagehide",releaseRideWakeLock);
+window.addEventListener("pageshow",()=>{wakeNextAttempt=0;requestRideWakeLock();maintainGPS();});
+window.addEventListener("pagehide",()=>{checkpoint(true);releaseRideWakeLock();});
 
 function readRides(){
  try {
-  const a=JSON.parse(localStorage.getItem(STORE_KEY)||"[]");
-  return Array.isArray(a)?a:[];
+  return strictRides();
  }catch(e){
   storageAvailable=false;
   return [];
@@ -414,15 +516,15 @@ function readRides(){
 
 function saveRide(){
  const ride={
-  id:String(Date.now()),
+  id:activeRideId,
   start:startedAt,
   end:finishedAt,
   ridingMs,distanceM,gainM,
   route:route.slice()
  };
  try {
-  const rides=readRides();
-  rides.unshift(ride);
+  const rides=strictRides();
+  if(!rides.some(r=>r.id===ride.id))rides.unshift(ride);
   localStorage.setItem(STORE_KEY,JSON.stringify(rides));
   return true;
  }catch(e){
@@ -597,7 +699,7 @@ function syncGhostTarget(){
 
 function renderGhostPace(){
  const active=state==="riding"||state==="paused";
- const elapsed=active?Math.max(0,Date.now()-startedAt):0;
+ const elapsed=active?elapsedAt():0;
  const ghostKm=ghostTargetKmh*elapsed/3600000;
  const youKm=active?distanceM/1000:0;
  const factor=units==="metric"?1:MPH;
@@ -706,6 +808,17 @@ function ghostOfflineSvg(points,ghost,live){
  return '<svg viewBox="0 0 320 300" role="img" aria-label="Offline GPS route comparison">'+
  '<rect width="320" height="300" fill="#101728"/>'+lines+dot(ghost,'#ff279b',7)+dot(live,'#315fe8',9)+'</svg>';
 }
+let mapLoading=false,mapLoadFailedAt=0;
+function loadOptionalMap(){
+ if(window.L||mapLoading||navigator.onLine===false||(mapLoadFailedAt&&Date.now()-mapLoadFailedAt<30000))return;
+ mapLoading=true;
+ const css=document.createElement("link");css.rel="stylesheet";css.href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";css.crossOrigin="anonymous";
+ const js=document.createElement("script");js.src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";js.crossOrigin="anonymous";js.async=true;
+ js.onload=()=>{mapLoading=false;if(!$('partner').classList.contains('hidden'))renderGhostRoute();};
+ js.onerror=()=>{mapLoading=false;mapLoadFailedAt=Date.now();js.remove();css.remove();};
+ document.head.append(css,js);
+}
+window.addEventListener("online",()=>{if(!$('partner').classList.contains('hidden'))loadOptionalMap();});
 function renderGhostRoute(){
  const ride=readRides().find(r=>r.id===ghostRideId);
  const points=ghostValidPoints(ride);
@@ -715,7 +828,7 @@ function renderGhostRoute(){
   status.textContent=ghostText("Ghost Pace remains available.","El ritmo Ghost sigue disponible.");return;
  }
  const active=state==='riding'||state==='paused';
- const elapsed=active?Math.max(0,Date.now()-startedAt):0;
+ const elapsed=active?elapsedAt():0;
  const ghost=ghostAtTime(points,elapsed);
  const live=active&&route.length?route[route.length-1]:null;
  const nearStart=live&&route.length&&ghostDist(route[0],points[0])<=150;
@@ -735,7 +848,7 @@ function renderGhostRoute(){
  }
  status.textContent=routeStatus;
  const userPoint=nearStart?live:null;
- if(window.L&&mapEl){
+ if(window.L&&mapEl&&navigator.onLine!==false){
   mapEl.classList.remove('hidden');fallback.classList.add('hidden');
   if(!ghostMap){
    ghostMap=L.map(mapEl,{zoomControl:true});
@@ -897,7 +1010,7 @@ function renderHistoryDetail(ride){
  deleteBtn.onclick=()=>confirmMoveRideDelete(()=>{
   try{
    localStorage.setItem(STORE_KEY,JSON.stringify(
-    readRides().filter(r=>r.id!==ride.id)
+    strictRides().filter(r=>r.id!==ride.id)
    ));
    selectedRideId=null;
    renderHistory();
@@ -944,25 +1057,28 @@ function render(){
  $("metricBtn").classList.toggle("active",units==="metric");
  $("imperialBtn").classList.toggle("active",units==="imperial");
  $("status").textContent=state==="riding"?
-  (moving?rideText("RIDING","PEDALEANDO"):rideText("AUTO PAUSED","PAUSA AUTOMÁTICA")):
+  (gpsHealth!=="tracking"?rideText(gpsHealth==="permission"?"GPS ACCESS":"GPS SEARCH",gpsHealth==="permission"?"PERMISO GPS":"BUSCANDO GPS"):
+   moving?rideText("RIDING","PEDALEANDO"):rideText("AUTO PAUSED","PAUSA AUTOMÁTICA")):
   (MOVE_RIDE_ES?({ready:"LISTO",paused:"EN PAUSA",finished:"FINALIZADO"}[state]||state.toUpperCase()):state.toUpperCase());
  $("control").textContent=rideText("Start Ride","Iniciar rodada");
- $("control").disabled=state==="riding"||state==="paused";
- $("pause").disabled=state==="ready"||state==="finished";
+ $("control").disabled=state==="riding"||state==="paused"||draftConflict;
+ $("pause").disabled=state==="ready"||state==="finished"||!!pendingEnd||draftConflict;
  $("pause").textContent=state==="paused"?rideText("Resume","Reanudar"):rideText("Pause","Pausar");
- $("finish").disabled=state==="ready"||state==="finished";
-  $("finish").textContent=rideText("Finish","Finalizar");
+ $("finish").disabled=state==="ready"||state==="finished"||draftConflict;
+  $("finish").textContent=pendingEnd?rideText("Retry Finish","Reintentar guardar"):rideText("Finish","Finalizar");
+ $("ghostFinish").textContent=$("finish").textContent;
  $("ghostStart").disabled=$("control").disabled;
  $("ghostPause").disabled=$("pause").disabled;
  $("ghostPause").textContent=state==="paused"?ghostText("Resume","Reanudar"):ghostText("Pause","Pausar");
  $("ghostFinish").disabled=$("finish").disabled;
  $("ghostRideStatus").textContent=state==="riding"?ghostText("Recording ride · GPS status: ","Grabando rodada · Estado GPS: ")+$("status").textContent:
-  state==="paused"?ghostText("Manually paused · elapsed time continues","Pausa manual · el tiempo total sigue avanzando"):
+  state==="paused"?(pendingEnd||recoveredAt?$("rideProtection").textContent:ghostText("Manually paused · elapsed time continues","Pausa manual · el tiempo total sigue avanzando")):
   state==="finished"?$("message").textContent:ghostText("Ready to record a ride.","Listo para grabar una rodada.");
 }
 
 $("metricBtn").onclick=()=>{
  units="metric";
+ if(rideIsActive())checkpoint(true);
  updateGhostTargetLabel();
  renderGhostPace();
  renderHistory();
@@ -970,6 +1086,7 @@ $("metricBtn").onclick=()=>{
 };
 $("imperialBtn").onclick=()=>{
  units="imperial";
+ if(rideIsActive())checkpoint(true);
  updateGhostTargetLabel();
  renderGhostPace();
  renderHistory();
@@ -983,10 +1100,12 @@ $("ghostPause").onclick=()=>$("pause").click();
 $("ghostFinish").onclick=()=>$("finish").click();
 
 function stopGPS(){
+ session++;
  if(watchId!==null){
-  navigator.geolocation.clearWatch(watchId);
+  try{navigator.geolocation.clearWatch(watchId);}catch(e){}
   watchId=null;
  }
+ gpsWatchSince=0;gpsLastCallback=0;
 }
 
 function clearMotion(){
@@ -1003,21 +1122,23 @@ function clearMotion(){
 }
 
 function gpsSuccess(pos){
- if(state!=="riding")return;
+ if(state!=="riding"||draftConflict||pendingEnd)return;
  const c=pos.coords,t=pos.timestamp,now=Date.now();
- if(!Number.isFinite(c.accuracy))return;
- $("accuracy").textContent=Math.round(c.accuracy)+" m";
-
- if(now-t>10000||c.accuracy>35){
-  routeBreak=true;
-  clearMotion();
-  $("message").textContent=rideText("Waiting for accurate, fresh GPS.","Esperando señal GPS reciente y precisa.");
-  render();
-  return;
+ // Never use stale, duplicate, non-finite, or out-of-range coordinates.
+ if(!c||!Number.isFinite(t)||t<startedAt||t<gpsWatchSince-1000||t<=lastAcceptedTimestamp||now-t>10000||t-now>1000)return;
+ gpsLastCallback=now;
+ if(!Number.isFinite(c.accuracy)||c.accuracy<0||c.accuracy>35||
+    !Number.isFinite(c.latitude)||Math.abs(c.latitude)>90||!Number.isFinite(c.longitude)||Math.abs(c.longitude)>180){
+  gpsGap("Waiting for accurate GPS · recording remains active.","Esperando GPS preciso · la grabación sigue activa.");
+  if(Number.isFinite(c.accuracy))$("accuracy").textContent=Math.round(c.accuracy)+" m";
+  render();return;
  }
-
+ // The next valid fix begins a fresh segment after any data gap.
+ if(lastFixAt&&t-lastFixAt>GPS_FIX_GAP){routeBreak=true;clearMotion();}
  if(lastFixAt&&t<=lastFixAt)return;
-
+ $("accuracy").textContent=Math.round(c.accuracy)+" m";
+ gpsHealth="tracking";gpsFailures=0;gpsRetryAt=0;lastAcceptedTimestamp=t;
+ const wasMoving=moving;
  let step=0,dt=0,derivedSpeed=0;
  if(lastFix){
   dt=(t-lastFixAt)/1000;
@@ -1027,8 +1148,11 @@ function gpsSuccess(pos){
   }
  }
 
+ if(lastFix&&dt>0&&step>dt*22+10){
+  gpsGap("GPS position jump rejected · acquiring signal.","Salto de posición GPS descartado · buscando señal.");render();return;
+ }
  const reportedSpeed=
- Number.isFinite(c.speed)&&c.speed>=0?c.speed:null;
+ Number.isFinite(c.speed)&&c.speed>=0&&c.speed<=22?c.speed:null;
  const speedMps=reportedSpeed!==null?reportedSpeed:derivedSpeed;
  const plausible=dt>0&&dt<=12&&step<=dt*22+10;
  const startThreshold=3.5;
@@ -1047,16 +1171,18 @@ function gpsSuccess(pos){
  }else{
   if(candidateMoving!==wantsMoving){
    candidateMoving=wantsMoving;
-   candidateSince=now;
+   candidateSince=t;
   }
   const delay=wantsMoving?1500:2500;
-  if(now-candidateSince>=delay){
+  if(t-candidateSince>=delay){
    moving=wantsMoving;
    candidateMoving=null;
    candidateSince=0;
   }
  }
 
+ // Accumulate only observed, plausible moving intervals, never wall-clock gaps.
+ if(plausible&&wasMoving&&wantsMoving)ridingMs+=dt*1000;
  if(c.accuracy<=20&&
     Number.isFinite(c.latitude)&&
     Number.isFinite(c.longitude)){
@@ -1069,7 +1195,7 @@ function gpsSuccess(pos){
   const gap=previous?(t-previous.t)/1000:0;
   const gapDistance=previous?
    haversine({latitude:previous.lat,longitude:previous.lon},c):0;
-  if(!previous||(gap>=2&&
+  if(!previous||(gap>0&&routeBreak)||(gap>=2&&
      gapDistance>=Math.max(3,c.accuracy*.3)&&
      gapDistance<=gap*22+10)){
    if(gap>12)point.break=true;
@@ -1080,7 +1206,7 @@ function gpsSuccess(pos){
   }
  }
 
- if(plausible&&c.accuracy<=20&&moving){
+ if(plausible&&c.accuracy<=20&&wasMoving&&wantsMoving){
   const noiseLimit=Math.max(2,c.accuracy*.3);
   if(step>noiseLimit&&step<=dt*22+10){
    distanceM+=step;
@@ -1128,60 +1254,102 @@ function gpsSuccess(pos){
  render();
 }
 
+function gpsGap(en,es){
+ routeBreak=true;clearMotion();gpsHealth="searching";
+ $("accuracy").textContent=rideText("Searching","Buscando");
+ $("message").textContent=rideText(en,es);
+}
+function scheduleGPSRetry(){
+ stopGPS();gpsFailures++;
+ gpsRetryAt=Date.now()+Math.min(30000,2000*2**Math.min(gpsFailures-1,4));
+}
 function gpsError(error){
- if(state!=="riding")return;
- routeBreak=true;
- clearMotion();
- $("accuracy").textContent=rideText("Unavailable","No disponible");
- $("message").textContent=rideText("GPS: ","GPS: ")+error.message;
+ if(state!=="riding"||draftConflict||pendingEnd)return;
+ gpsLastCallback=Date.now();
+ gpsGap("GPS signal unavailable · reconnecting automatically.","Señal GPS no disponible · reconexión automática.");
  if(error.code===1){
-  state="paused";
-  stopGPS();
- }
+  // A denied permission is not a temporary reception fault. Do not repeatedly prompt.
+  stopGPS();gpsPermissionBlocked=true;gpsHealth="permission";gpsPermissionCheckAt=Date.now()+10000;
+  $("message").textContent=rideText("Location access denied. Allow GPS in device/browser settings when safely stopped.","Acceso a ubicación denegado. Permite el GPS en los ajustes del dispositivo/navegador cuando estés detenido.");
+  checkpoint(true);checkGPSPermission();
+ }else scheduleGPSRetry();
  render();
 }
-
+function checkGPSPermission(){
+ if(!gpsPermissionBlocked||!navigator.geolocation||!navigator.permissions||gpsPermissionQuery||document.visibilityState!=="visible"||Date.now()<gpsPermissionCheckAt)return;
+ gpsPermissionQuery=true;gpsPermissionCheckAt=Date.now()+10000;
+ const observedSession=session;
+ Promise.resolve().then(()=>navigator.permissions.query({name:"geolocation"})).then(p=>{
+  if(session!==observedSession||state!=="riding")return;
+  if(p.state==="granted"){
+   gpsPermissionBlocked=false;gpsRetryAt=0;startGPS();
+  }
+ }).catch(()=>{}).finally(()=>{gpsPermissionQuery=false;});
+}
 function startGPS(){
+ if(state!=="riding"||draftConflict||pendingEnd||gpsPermissionBlocked||watchId!==null)return;
  if(!navigator.geolocation){
-  state="paused";
+  gpsPermissionBlocked=true;gpsHealth="permission";
   $("message").textContent=rideText("Geolocation not supported.","Este dispositivo no admite geolocalización.");
-  render();
-  return;
+  render();return;
  }
  const thisSession=++session;
- watchId=navigator.geolocation.watchPosition(
-  pos=>{
-   if(thisSession===session)gpsSuccess(pos);
-  },
-  error=>{
-   if(thisSession===session)gpsError(error);
-  },
-  {enableHighAccuracy:true,maximumAge:0,timeout:20000}
- );
+ gpsWatchSince=Date.now();gpsLastCallback=0;gpsHealth="searching";
+ try{
+  const id=navigator.geolocation.watchPosition(
+   pos=>{if(thisSession===session)gpsSuccess(pos);},
+   error=>{if(thisSession===session)gpsError(error);},
+   {enableHighAccuracy:true,maximumAge:0,timeout:20000}
+  );
+  if(thisSession===session)watchId=id;
+  else navigator.geolocation.clearWatch(id);
+ }catch(e){gpsError({code:e.name==="SecurityError"?1:2});}
 }
-
+function maintainGPS(now=Date.now()){
+ if(state!=="riding"||draftConflict||pendingEnd)return;
+ if(gpsPermissionBlocked){checkGPSPermission();return;}
+ if(lastReceivedAt&&now-lastReceivedAt>GPS_FIX_GAP){
+  gpsGap("GPS signal interrupted · recording remains active.","Señal GPS interrumpida · la grabación sigue activa.");
+ }
+ // No callbacks (as distinct from poor-quality fixes): restart a stalled watch.
+ if(watchId!==null&&now-(gpsLastCallback||gpsWatchSince)>GPS_WATCH_SILENCE){
+  gpsGap("GPS session stalled · reconnecting automatically.","Sesión GPS detenida · reconexión automática.");scheduleGPSRetry();
+ }
+ if(watchId===null&&now>=gpsRetryAt)startGPS();
+}
 function stopTracking(){
- session++;
- stopGPS();
- clearMotion();
+ stopGPS();clearMotion();gpsHealth="idle";gpsPermissionBlocked=false;gpsRetryAt=0;gpsFailures=0;gpsPermissionCheckAt=0;lastAcceptedTimestamp=0;
 }
 
 const TRAIN_LAB_HOME="https://jjmadridt.github.io/A1SC-TrainLab-Test/";
 $("trainLabHome").onclick=()=>{
  if((state==="riding"||state==="paused")&&
-    !window.confirm(rideText("A ride is in progress. Leaving MOVE may stop GPS recording and your unsaved ride may be lost. Finish and save your ride before leaving. Leave anyway?","Hay una rodada en curso. Salir de MOVE puede detener el GPS y perder la rodada sin guardar. Finaliza y guarda antes de salir. ¿Salir de todos modos?")))return;
+    !window.confirm(rideText("A ride is in progress. Leaving MOVE may stop GPS recording. MOVE will try to save a recovery checkpoint, but finishing first is safer. Leave anyway?","Hay una rodada en curso. Salir de MOVE puede detener el GPS. MOVE intentará guardar un respaldo, pero es más seguro finalizar primero. ¿Salir de todos modos?")))return;
+ checkpoint(true);
  window.location.assign(TRAIN_LAB_HOME);
 };
 
 $("control").onclick=()=>{
- if(state!=="ready"&&state!=="finished")return;
+ if((state!=="ready"&&state!=="finished")||draftConflict)return;
+ try{
+  if(localStorage.getItem(ACTIVE_KEY)!==null){conflictStop();return;}
+ }catch(e){protectionNotice("Storage unavailable. Cannot safely start a ride.","Almacenamiento no disponible. No se puede iniciar una rodada de forma segura.");return;}
  const now=Date.now();
  stopTracking();
  reset();
  startedAt=now;
  finishedAt=0;
- lastTick=now;
+ 
  state="riding";
+ activeRideId=String(now)+"-"+(globalThis.crypto?.randomUUID?.()||Math.random().toString(36).slice(2));
+ expectedDraft=null;recoveredAt=0;pendingEnd=0;
+ if(!checkpoint(true)){
+  if(!draftConflict){
+   state="ready";activeRideId=null;startedAt=0;
+   protectionNotice("Cannot start safely: the initial ride backup failed. Check available browser storage and try again.","No se puede iniciar de forma segura: falló el respaldo inicial. Revisa el almacenamiento disponible e inténtalo de nuevo.");
+  }
+  render();return;
+ }
  requestRideWakeLock();
  $("message").textContent=rideText("Connecting to GPS...","Conectando al GPS...");
  startGPS();
@@ -1189,6 +1357,7 @@ $("control").onclick=()=>{
 };
 
 $("pause").onclick=()=>{
+ if(draftConflict||pendingEnd)return;
  const now=Date.now();
  if(state==="riding"){
   state="paused";
@@ -1196,48 +1365,49 @@ $("pause").onclick=()=>{
   stopTracking();
   $("message").textContent=rideText("Manually paused. Elapsed time continues.","Pausa manual. El tiempo total sigue avanzando.");
  }else if(state==="paused"){
-  state="riding";
-  lastTick=now;
+  const priorRecovery=recoveredAt;
+  state="riding";recoveredAt=0;
+  if(!checkpoint(true)){state="paused";recoveredAt=priorRecovery;render();return;}
+  requestRideWakeLock();
+  
   routeBreak=true;
   clearMotion();
   $("message").textContent=rideText("Reconnecting to GPS...","Reconectando al GPS...");
   startGPS();
  }
+ checkpoint(true);
  render();
 };
 
 $("finish").onclick=()=>{
- if(state==="ready"||state==="finished")return;
- finishedAt=Date.now();
- state="finished";
+ if(!rideIsActive()||draftConflict)return;
+ pendingEnd=pendingEnd||recoveredAt||Math.max(startedAt,Date.now());
+ finishedAt=pendingEnd;
+ state="paused";
  releaseRideWakeLock();
  stopTracking();
- const saved=saveRide();
- $("message").textContent=saved?
-  rideText("Ride saved! Open History to view your route and export GPX.","¡Rodada guardada! Abre Historial para ver tu ruta y exportar GPX."):
-  rideText("Storage failed. This ride was NOT saved. Check browser storage settings.","Error de almacenamiento. NO se guardó esta rodada. Revisa el almacenamiento del navegador.");
- renderHistory();
- render();
+ // Preserve the requested finish time and data even if History storage fails.
+ checkpoint(true);
+ if(draftConflict)return;
+ if(saveRide()){
+  state="finished";pendingEnd=0;recoveredAt=0;
+  protectionNotice("","");
+  removeSavedDraft();
+  $("message").textContent=rideText("Ride saved! Open History to view your route and export GPX.","¡Rodada guardada! Abre Historial para ver tu ruta y exportar GPX.");
+ }else{
+  $("message").textContent=rideText("History save failed. Free storage and press Retry Finish. Do not clear MOVE data.","No se guardó en Historial. Libera espacio y pulsa Reintentar guardar. No borres los datos de MOVE.");
+  protectionNotice("History save failed. Keep MOVE open and press Retry Finish; your last successful checkpoint remains available.","Falló el guardado en Historial. Mantén MOVE abierto y pulsa Reintentar guardar; el último respaldo exitoso sigue disponible.");
+ }
+ renderHistory();render();
 };
 
 setInterval(()=>{
  const now=Date.now();
- const delta=Math.max(0,Math.min(now-lastTick,1000));
- const fresh=lastReceivedAt&&now-lastReceivedAt<7000;
- if(state==="riding"&&moving&&fresh){
-  ridingMs+=delta;
- }
- lastTick=now;
-
- if(state==="riding"&&lastReceivedAt&&!fresh){
-  routeBreak=true;
-  clearMotion();
-  $("message").textContent=rideText("GPS signal interrupted. Timer paused.","Se interrumpió la señal GPS. Temporizador en pausa.");
- }
-
+ maintainGPS(now);
+ if(wakeWanted())requestRideWakeLock();
  $("ridingTime").textContent=fmt(ridingMs);
- const elapsed=state==="ready"?0:
- (state==="finished"?finishedAt:now)-startedAt;
+ const elapsed=elapsedAt(now);
+ if(rideIsActive())checkpoint();
  $("elapsedTime").textContent=fmt(elapsed);
  render();
  renderGhostPace();
@@ -1251,7 +1421,7 @@ document.querySelectorAll("[data-page]").forEach(btn=>{
   );
   $(btn.dataset.page).classList.remove("hidden");
   if(btn.dataset.page==="history")renderHistory();
-  if(btn.dataset.page==="partner")renderGhost();
+  if(btn.dataset.page==="partner"){renderGhost();loadOptionalMap();}
   document.querySelectorAll("[data-page]").forEach(
    b=>b.classList.toggle("active",b===btn)
   );
@@ -1267,6 +1437,9 @@ if(MOVE_RIDE_ES){
  returnSection.querySelector('.panel').textContent='La navegación de regreso estará disponible cuando la grabación de rutas sea confiable.';
 }
 if(MOVE_RIDE_ES) $("message").textContent="GPS inactivo. Pulsa Iniciar rodada.";
+restoreDraft();
+$("ridingTime").textContent=fmt(ridingMs);
+$("elapsedTime").textContent=fmt(elapsedAt());
 render();
 renderHistory();
 syncGhostTarget();
@@ -1277,11 +1450,9 @@ renderGhostRoute();
 
 <script>
   if ("serviceWorker" in navigator) {
-    window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js")
-        .then(() => console.log("MOVE service worker registered"))
-        .catch(error => console.error("MOVE service worker error:", error));
-    });
+    navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"})
+      .then(() => console.log("MOVE service worker registered"))
+      .catch(error => console.error("MOVE service worker error:", error));
   }
 </script>
 
