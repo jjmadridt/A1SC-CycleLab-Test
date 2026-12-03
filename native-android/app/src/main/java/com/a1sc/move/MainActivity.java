@@ -9,6 +9,9 @@ import android.os.*;
 import android.provider.MediaStore;
 import android.webkit.*;
 import android.view.WindowManager;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+import android.graphics.Insets;
 import org.json.*;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -17,8 +20,24 @@ public final class MainActivity extends Activity {
  private WebView web; private RideStore store; private volatile boolean visible=false;
  private long lastServiceRetry=0;
  private static final String PAGE="file:///android_asset/index.html";
- @Override public void onCreate(Bundle b){super.onCreate(b);store=RideStore.get(this);web=new WebView(this);setContentView(web);
-  if(Build.VERSION.SDK_INT>=30){web.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets b0=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.displayCutout());v.setPadding(b0.left,b0.top,b0.right,b0.bottom);return insets;});}
+ @Override public void onCreate(Bundle b){super.onCreate(b);store=RideStore.get(this);web=new WebView(this);
+  // Size the actual WebView viewport to the safe content area, not its internal padding.
+  FrameLayout content=new FrameLayout(this);
+  content.setBackgroundColor(0xff090b12);
+  web.setBackgroundColor(0xff090b12);
+  content.addView(web,new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,FrameLayout.LayoutParams.MATCH_PARENT));
+  if(Build.VERSION.SDK_INT>=30){
+   getWindow().setDecorFitsSystemWindows(false);
+   final int safeTypes=WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout();
+   content.setOnApplyWindowInsetsListener((v,insets)->{
+    Insets safe=insets.getInsets(safeTypes);
+    v.setPadding(safe.left,safe.top,safe.right,safe.bottom);
+    // The parent has already reserved these insets. Preserve other types (e.g. IME).
+    return new WindowInsets.Builder(insets).setInsets(safeTypes,Insets.NONE).setInsetsIgnoringVisibility(safeTypes,Insets.NONE).build();
+   });
+  }
+  setContentView(content);
+  if(Build.VERSION.SDK_INT>=30)content.requestApplyInsets();
   // Only bundled trusted code can execute in this WebView. No remote scripts or pages.
   WebSettings s=web.getSettings();s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);s.setBlockNetworkLoads(true);s.setAllowFileAccessFromFileURLs(false);s.setAllowUniversalAccessFromFileURLs(false);
   web.setWebChromeClient(new WebChromeClient());web.setWebViewClient(new WebViewClient(){@Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){return !PAGE.equals(r.getUrl().toString());}});
