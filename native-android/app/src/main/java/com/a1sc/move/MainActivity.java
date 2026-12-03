@@ -14,6 +14,9 @@ import android.widget.FrameLayout;
 import android.graphics.Insets;
 import org.json.*;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.BufferedWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 
 public final class MainActivity extends Activity {
@@ -59,7 +62,15 @@ public final class MainActivity extends Activity {
   @JavascriptInterface public String start(String id,long start){try{if(!visible||!fine())throw new IllegalStateException("Permission / visibility");store.begin(id,start);wake(true);service();return "ok";}catch(Exception e){return error(e);}}
   @JavascriptInterface public String events(String id,long seq){try{return store.events(id,seq).toString();}catch(Exception e){return error(e);}}
   @JavascriptInterface public String change(String id,String next){try{if(!next.equals("paused")&&!next.equals("riding")&&!next.equals("finished"))throw new IllegalArgumentException();if(next.equals("riding")&&(!fine()||!visible))throw new IllegalStateException();store.transition(id,next);if(next.equals("finished")){stopService(new Intent(MainActivity.this,RideService.class));wake(false);}else if(visible&&fine())service();return "ok";}catch(Exception e){return error(e);}}
-  @JavascriptInterface public String ack(String id){try{store.acknowledge(id);return "ok";}catch(Exception e){return error(e);}}
+  @JavascriptInterface public String ack(String id,String diagnostics){try{store.acknowledge(id,diagnostics);return "ok";}catch(Exception e){return error(e);}}
+  @JavascriptInterface public String deleteDiagnostics(String id){try{store.deleteArchive(id);return "ok";}catch(Exception e){return error(e);}}
+  @JavascriptInterface public String exportDiagnostics(String id){Uri uri=null;try{
+   if(!id.matches("[A-Za-z0-9-]{1,100}"))throw new IllegalArgumentException();
+   ContentValues v=new ContentValues();v.put(MediaStore.Downloads.DISPLAY_NAME,"MOVE-"+id+"-GPS.json");v.put(MediaStore.Downloads.MIME_TYPE,"application/json");v.put(MediaStore.Downloads.IS_PENDING,1);
+   uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);if(uri==null)throw new IllegalStateException();
+   try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IllegalStateException();try(Writer writer=new BufferedWriter(new OutputStreamWriter(out,StandardCharsets.UTF_8))){store.writeArchive(id,writer);}}
+   v.clear();v.put(MediaStore.Downloads.IS_PENDING,0);getContentResolver().update(uri,v,null,null);return "ok";
+  }catch(Exception e){if(uri!=null)try{getContentResolver().delete(uri,null,null);}catch(Exception ignored){}return error(e);}}
   @JavascriptInterface public void openTrainLab(){runOnUiThread(()->{try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://jjmadridt.github.io/A1SC-TrainLab-Test/")));}catch(Exception ignored){}});}
   @JavascriptInterface public String exportGpx(String filename,String xml){Uri uri=null;try{if(!filename.matches("MOVE-[A-Za-z0-9-]+\\.gpx"))throw new IllegalArgumentException();ContentValues v=new ContentValues();v.put(MediaStore.Downloads.DISPLAY_NAME,filename);v.put(MediaStore.Downloads.MIME_TYPE,"application/gpx+xml");v.put(MediaStore.Downloads.IS_PENDING,1);uri=getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);if(uri==null)throw new IllegalStateException();try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IllegalStateException();out.write(xml.getBytes(StandardCharsets.UTF_8));}v.clear();v.put(MediaStore.Downloads.IS_PENDING,0);getContentResolver().update(uri,v,null,null);return "ok";}catch(Exception e){if(uri!=null)try{getContentResolver().delete(uri,null,null);}catch(Exception ignored){}return error(e);}}
  }

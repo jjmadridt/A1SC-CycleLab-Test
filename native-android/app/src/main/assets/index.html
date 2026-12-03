@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#090B12">
 
 <link rel="icon" type="image/png" href="./move-icon-192.png">
-<link rel="apple-touch-icon" href="./move-icon-192.png"><title>MOVE by A1SC · v1.6.0-dev.2 · Native GPS</title>
+<link rel="apple-touch-icon" href="./move-icon-192.png"><title>MOVE by A1SC · v1.6.0-dev.3 · Native GPS</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#090B12;color:#fff;font-family:Arial,Helvetica,sans-serif}
@@ -186,7 +186,7 @@ button:disabled{opacity:.4}
 
 <p class="note" id="message">GPS inactive. Press Start Ride.</p>
 <p class="note hidden" id="screenStatus"></p>
-<p class="note" id="moveVersion">v1.6.0-dev.2 · Native GPS</p>
+<p class="note" id="moveVersion">v1.6.0-dev.3 · Native GPS</p>
 <p class="note">Native GPS test. Recording uses the Android location service. Screen stays on during a ride; locking it is supported for testing. Street maps are disabled in this build. Export GPX for backup.</p>
 </section>
 
@@ -525,7 +525,7 @@ function saveRide(){
   end:finishedAt,
   ridingMs,distanceM,gainM,
   route:route.slice(),
-  nativeGPS:{samples:nativeSamples,maxGapMs:nativeMaxGap}
+  nativeGPS:{samples:nativeSamples,maxGapMs:nativeMaxGap,processingVersion:3,...nativeStats}
  };
  try {
   const rides=strictRides();
@@ -1011,7 +1011,20 @@ function renderHistoryDetail(ride){
  if(ride.nativeGPS){const diag=document.createElement("p");diag.className="note";
   diag.textContent=historyText("Native GPS samples: ","Muestras GPS nativas: ")+ride.nativeGPS.samples+
   historyText(" · Largest interval between fixes: "," · Mayor intervalo entre muestras: ")+(ride.nativeGPS.maxGapMs/1000).toFixed(1)+" s";
-  detail.appendChild(diag);}
+  detail.appendChild(diag);
+  if(ride.nativeGPS.processingVersion===3){
+   const q=ride.nativeGPS;const quality=document.createElement("p");quality.className="note";
+   quality.textContent=historyText("Usable fixes: ","Muestras útiles: ")+q.usable+
+    historyText(" · Moderate accuracy: "," · Precisión moderada: ")+q.moderate+
+    historyText(" · Poor accuracy: "," · Precisión baja: ")+q.accuracy+
+    historyText(" · Position jumps: "," · Saltos de posición: ")+q.jump+
+    historyText(" · Invalid/duplicate: "," · Inválidas/duplicadas: ")+q.invalid+
+    historyText(" · Unusable GPS gaps: "," · Interrupciones GPS: ")+q.gaps+
+    historyText(" · Longest usable-fix interval: "," · Mayor intervalo útil: ")+(q.maxUsableGapMs/1000).toFixed(1)+" s"+
+    (q.routeLimit?historyText(" · Route preview limit reached; raw GPS retained."," · Límite de vista de ruta; GPS original conservado."):"");
+   detail.appendChild(quality);
+  }
+ }
  const map=document.createElement("div");
  map.innerHTML=routeSVG(ride.route);
  detail.appendChild(map);
@@ -1027,13 +1040,25 @@ function renderHistoryDetail(ride){
    localStorage.setItem(STORE_KEY,JSON.stringify(
     strictRides().filter(r=>r.id!==ride.id)
    ));
+   if(window.MoveNative&&ride.nativeGPS?.processingVersion===3&&MoveNative.deleteDiagnostics(ride.id)!=="ok")
+    alert(historyText("Ride removed from History, but raw GPS cleanup failed.","Rodada eliminada del historial, pero no se pudo limpiar el GPS original."));
    selectedRideId=null;
    renderHistory();
   }catch(e){
    alert(historyText("Unable to delete ride from browser storage.","No se pudo eliminar la rodada del almacenamiento del navegador."));
   }
  });
- actions.append(exportBtn,deleteBtn);
+ actions.append(exportBtn);
+ if(window.MoveNative&&ride.nativeGPS?.processingVersion===3){
+  const rawBtn=document.createElement("button");
+  rawBtn.textContent=historyText("Export GPS diagnostics","Exportar diagnóstico GPS");
+  rawBtn.onclick=()=>{
+   const result=MoveNative.exportDiagnostics(ride.id);
+   alert(result==="ok"?historyText("GPS diagnostics saved to Downloads. Contains your location history; share only if you choose.","Diagnóstico GPS guardado en Descargas. Contiene tu historial de ubicación; compártelo solo si lo deseas."):historyText("Diagnostics export failed or is unavailable.","No se pudo exportar el diagnóstico o no está disponible."));
+  };
+  actions.appendChild(rawBtn);
+ }
+ actions.appendChild(deleteBtn);
  detail.appendChild(actions);
 }
 
@@ -1340,7 +1365,75 @@ function stopTracking(){
 // Native test adapter: replay ordered, durable fixes independently of WebView lifetime.
 let nativeSeq=0,nativeId=null,nativeBusy=false,nativeLatestFix=0,nativeSamples=0,nativeMaxGap=0,nativePriorFix=0;
 function nativeWarning(en,es){protectionNotice(en,es);}
-function nativeBoundary(){routeBreak=true;clearMotion();}
+// Native processing is based only on journal timestamps, never on WebView wall-clock timing.
+// Raw journal is archived in SQLite when History is saved, independently of the route preview.
+const NATIVE_MAX_ACCURACY=35,NATIVE_MAX_SPEED=35,NATIVE_ROUTE_LIMIT=25000;
+let nativeStats,nativeDecisions,nativeDistanceAnchor,nativePreviousSpeed;
+function resetNativeProcessing(){
+ nativeStats={usable:0,moderate:0,accuracy:0,jump:0,invalid:0,gaps:0,maxUsableGapMs:0,routeLimit:0};
+ nativeDecisions=[];nativeDistanceAnchor=null;nativePreviousSpeed=null;
+}
+resetNativeProcessing();
+function nativeBoundary(){routeBreak=true;clearMotion();nativeDistanceAnchor=null;nativePreviousSpeed=null;}
+function nativeFix(pos){
+ const c=pos?.coords,t=pos?.timestamp;
+ if(!c||!Number.isFinite(t)||t<startedAt||t<=lastAcceptedTimestamp||
+    !Number.isFinite(c.latitude)||Math.abs(c.latitude)>90||!Number.isFinite(c.longitude)||Math.abs(c.longitude)>180){nativeStats.invalid++;return "invalid";}
+ // An isolated rejected fix does not clear the last usable position.
+ if(!Number.isFinite(c.accuracy)||c.accuracy<0||c.accuracy>NATIVE_MAX_ACCURACY){nativeStats.accuracy++;return "accuracy";}
+ let dt=lastFixAt?(t-lastFixAt)/1000:0;
+ const step=lastFix?haversine(lastFix,c):0;
+ const reported=Number.isFinite(c.speed)&&c.speed>=0&&c.speed<=NATIVE_MAX_SPEED?c.speed:null;
+ if(dt>0&&dt<=GPS_FIX_GAP/1000){
+  const tolerance=Math.min(15,Math.max(5,(lastFix.accuracy+c.accuracy)*.5));
+  // Allow legitimate fast descents; reject physically implausible or speed-inconsistent jumps.
+  const speedBound=reported!==null&&nativePreviousSpeed!==null?Math.min(NATIVE_MAX_SPEED,Math.max(reported,nativePreviousSpeed)+12):NATIVE_MAX_SPEED;
+  if(step>dt*speedBound+tolerance){nativeStats.jump++;return "jump";}
+ }
+ if(dt>GPS_FIX_GAP/1000){nativeStats.gaps++;nativeBoundary();dt=0;}
+ // The time between usable fixes is diagnostic, including gaps caused by filtering.
+ if(lastUsableNativeAt)nativeStats.maxUsableGapMs=Math.max(nativeStats.maxUsableGapMs,t-lastUsableNativeAt);
+ lastUsableNativeAt=t;
+ nativeStats.usable++;if(c.accuracy>20)nativeStats.moderate++;
+ lastAcceptedTimestamp=t;lastReceivedAt=Date.now();gpsHealth="tracking";
+ const speed=reported!==null?reported:dt>0?step/dt:0;
+ const kmh=Math.min(NATIVE_MAX_SPEED*3.6,Math.max(0,speed*3.6));
+ const wantsMoving=kmh>=(moving?2:3.5);
+ const prevMoving=nativePreviousSpeed!==null&&nativePreviousSpeed*3.6>=(moving?2:3.5);
+ if(wantsMoving===moving){candidateMoving=null;candidateSince=0;}
+ else{
+  if(candidateMoving!==wantsMoving){candidateMoving=wantsMoving;candidateSince=t;}
+  if(t-candidateSince>=(wantsMoving?1500:2500)){moving=wantsMoving;candidateMoving=null;candidateSince=0;}
+ }
+ currentKmh=kmh;
+ if(dt>0&&prevMoving&&wantsMoving){
+  ridingMs+=dt*1000;
+  // Accumulate slow movement across fixes rather than dropping every short one-second step.
+  if(!nativeDistanceAnchor)nativeDistanceAnchor=lastFix;
+  const displacement=haversine(nativeDistanceAnchor,c);
+  const noise=Math.max(2,Math.min(6,c.accuracy*.25));
+  if(displacement>=noise){distanceM+=displacement;nativeDistanceAnchor=c;}
+ }else nativeDistanceAnchor=null;
+ // Thinning does not create breaks. Breaks only come from a manual boundary or actual unusable-fix gap.
+ const prev=route.at(-1);
+ const routeStep=prev?haversine({latitude:prev.lat,longitude:prev.lon},c):0;
+ const keep=!prev||routeBreak||(wantsMoving&&t-prev.t>=2000&&routeStep>=Math.max(2,Math.min(6,c.accuracy*.25)));
+ let reason=c.accuracy>20?"usable_moderate":"usable";
+ if(keep){
+  if(route.length<NATIVE_ROUTE_LIMIT){route.push({lat:c.latitude,lon:c.longitude,t,alt:Number.isFinite(c.altitude)?c.altitude:null,break:routeBreak});routeBreak=false;reason+="_route";}
+  else{nativeStats.routeLimit++;reason+="_limit";}
+ }else reason+="_thinned";
+ // Keep existing conservative elevation filtering; medium accuracy fixes do not add climb.
+ if(moving&&c.accuracy<=20&&Number.isFinite(c.altitude)&&(!Number.isFinite(c.altitudeAccuracy)||c.altitudeAccuracy<=35)){
+  if(lastAltitude!==null&&Math.abs(c.altitude-lastAltitude)>12){altitudeSamples=[];climbAnchor=null;}
+  else{altitudeSamples.push(c.altitude);if(altitudeSamples.length>5)altitudeSamples.shift();
+   if(altitudeSamples.length>=3){const sorted=[...altitudeSamples].sort((a,b)=>a-b);const filtered=sorted[Math.floor(sorted.length/2)];if(climbAnchor===null)climbAnchor=filtered;const change=filtered-climbAnchor;if(change>=3){gainM+=change;climbAnchor=filtered;}else if(change<=-3)climbAnchor=filtered;}}
+  lastAltitude=c.altitude;
+ }else{lastAltitude=null;altitudeSamples=[];climbAnchor=null;}
+ lastFix=c;lastFixAt=t;nativePreviousSpeed=speed;
+ return reason;
+}
+let lastUsableNativeAt=0;
 function nativeSync(){
  if(nativeBusy)return false;
  nativeBusy=true;
@@ -1350,7 +1443,7 @@ function nativeSync(){
   const j=info.ride;
   if(!j)return true;
   if(nativeId!==j.id){
-   reset();nativeId=j.id;activeRideId=j.id;nativeSeq=0;nativeLatestFix=0;nativeSamples=0;nativeMaxGap=0;nativePriorFix=0;
+   reset();nativeId=j.id;activeRideId=j.id;nativeSeq=0;nativeLatestFix=0;nativeSamples=0;nativeMaxGap=0;nativePriorFix=0;lastUsableNativeAt=0;resetNativeProcessing();
    startedAt=j.start;finishedAt=0;pendingEnd=0;recoveredAt=0;
    lastAcceptedTimestamp=0;gpsWatchSince=0;state="riding";gpsHealth="searching";
   }
@@ -1364,9 +1457,10 @@ function nativeSync(){
      state="riding";
      const t=e.payload.timestamp;
      if(Number.isFinite(t)&&t>nativePriorFix){if(nativePriorFix)nativeMaxGap=Math.max(nativeMaxGap,t-nativePriorFix);nativePriorFix=t;nativeSamples++;}
-     gpsSuccess(e.payload,true);nativeLatestFix=Math.max(nativeLatestFix,t);
+     const reason=nativeFix(e.payload);nativeDecisions.push([e.seq,reason]);
+     if(Number.isFinite(t))nativeLatestFix=Math.max(nativeLatestFix,t);
     }else if(e.kind==="paused"||e.kind==="riding"||e.kind==="finished"){
-     nativeBoundary();nativePriorFix=0;state=e.kind==="riding"?"riding":"paused";
+     nativeBoundary();nativePriorFix=0;lastUsableNativeAt=0;state=e.kind==="riding"?"riding":"paused";
     }
     nativeSeq=e.seq;
    }
@@ -1378,8 +1472,8 @@ function nativeSync(){
    if(!saveRide()){
     nativeWarning("History save failed; GPS journal retained. Retry Finish.","Falló el guardado; se conservó el registro GPS. Reintenta Finalizar.");render();return false;
    }
-   if(MoveNative.ack(j.id)!=="ok"){
-    nativeWarning("Ride saved; journal cleanup pending. Retry Finish.","Rodada guardada; limpieza pendiente. Reintenta Finalizar.");render();return false;
+   if(MoveNative.ack(j.id,JSON.stringify({version:3,summary:nativeStats,decisions:nativeDecisions}))!=="ok"){
+    nativeWarning("Ride saved; raw GPS archive pending. Retry Finish.","Rodada guardada; archivo GPS pendiente. Reintenta Finalizar.");render();return false;
    }
    state="finished";pendingEnd=0;nativeId=null;activeRideId=null;
    protectionNotice("","");$("message").textContent=rideText("Ride saved! Open History to view your route and export GPX.","¡Rodada guardada! Abre Historial para ver tu ruta y exportar GPX.");renderHistory();render();return true;
@@ -1391,6 +1485,13 @@ function nativeSync(){
    // Do not clear last accepted fix while replay is possible. Mark gap by actual GPS timestamps.
    currentKmh=0;gpsHealth=!info.permitted?"permission":"searching";
    $("message").textContent=rideText(!info.permitted?"Precise location permission required. Fix when safely stopped.":"Native GPS · waiting for a reliable fix.",!info.permitted?"Se requiere ubicación precisa. Corrige al detenerte.":"GPS nativo · esperando señal precisa.");
+  }
+  else if(j.state==="riding"&&lastFixAt&&Date.now()-lastFixAt<=GPS_FIX_GAP){
+   gpsHealth="tracking";$("accuracy").textContent=Math.round(lastFix.accuracy)+" m";
+   $("message").textContent=moving?rideText("GPS active · Movement detected","GPS activo · Movimiento detectado"):rideText("GPS active · Waiting for movement","GPS activo · Esperando movimiento");
+  }else if(j.state==="riding"){
+   currentKmh=0;gpsHealth="searching";$("accuracy").textContent=rideText("Searching","Buscando");
+   $("message").textContent=rideText("Native GPS · waiting for a reliable fix.","GPS nativo · esperando señal precisa.");
   }
   render();return true;
  }catch(e){nativeWarning("Cannot read the native ride journal. Do not clear app data.","No se puede leer el registro nativo. No borres los datos de la app.");return false;}

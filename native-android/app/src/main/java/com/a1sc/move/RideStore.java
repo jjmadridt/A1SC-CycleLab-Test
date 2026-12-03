@@ -5,18 +5,21 @@ import android.database.Cursor;
 import android.database.sqlite.*;
 import android.location.Location;
 import org.json.*;
+import java.io.*;
 
 /** App-private durable journal. Never discard fixes before History confirms a save. */
 final class RideStore extends SQLiteOpenHelper {
  private static RideStore instance;
  static synchronized RideStore get(Context c) { if(instance==null) instance=new RideStore(c.getApplicationContext()); return instance; }
- private RideStore(Context c){super(c,"move-native-journal.db",null,1);}
+ private RideStore(Context c){super(c,"move-native-journal.db",null,2);}
  @Override public void onCreate(SQLiteDatabase d){
   d.execSQL("CREATE TABLE ride (id TEXT PRIMARY KEY, start INTEGER NOT NULL, state TEXT NOT NULL, end INTEGER NOT NULL DEFAULT 0)");
   d.execSQL("CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, ride TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL)");
   d.execSQL("CREATE INDEX ride_event ON event(ride,seq)");
+  createArchive(d);
  }
- @Override public void onUpgrade(SQLiteDatabase d,int old,int next){throw new IllegalStateException("Unsupported journal migration");}
+ private void createArchive(SQLiteDatabase d){d.execSQL("CREATE TABLE archive (id TEXT PRIMARY KEY, start INTEGER NOT NULL, end INTEGER NOT NULL, diagnostics TEXT NOT NULL)");}
+ @Override public void onUpgrade(SQLiteDatabase d,int old,int next){if(old==1&&next==2){createArchive(d);return;}throw new IllegalStateException("Unsupported journal migration");}
  synchronized JSONObject active(){
   try(Cursor c=getReadableDatabase().rawQuery("SELECT id,start,state,end FROM ride LIMIT 1",null)){
    if(!c.moveToFirst())return null;
@@ -52,8 +55,31 @@ final class RideStore extends SQLiteOpenHelper {
    while(c.moveToNext()){JSONObject j=new JSONObject();j.put("seq",c.getLong(0));j.put("kind",c.getString(1));j.put("payload",new JSONObject(c.getString(2)));a.put(j);}return a;
   }catch(JSONException e){throw new IllegalStateException(e);}
  }
- synchronized void acknowledge(String id){
-  JSONObject j=active();if(j==null)return;if(!id.equals(j.optString("id"))||!"finished".equals(j.optString("state")))throw new IllegalStateException("Cannot clear active ride");
-  SQLiteDatabase d=getWritableDatabase();d.beginTransaction();try{d.delete("event","ride=?",new String[]{id});d.delete("ride","id=?",new String[]{id});d.setTransactionSuccessful();}finally{d.endTransaction();}
+ // Archive and clear the active session atomically. Keep the original events for offline analysis.
+ synchronized void acknowledge(String id,String diagnostics){
+  JSONObject j=active();if(j==null){if(archived(id))return;throw new IllegalStateException("Missing ride");}if(!id.equals(j.optString("id"))||!"finished".equals(j.optString("state")))throw new IllegalStateException("Cannot clear active ride");
+  try{new JSONObject(diagnostics);}catch(JSONException e){throw new IllegalArgumentException("Invalid diagnostics",e);}
+  SQLiteDatabase d=getWritableDatabase();d.beginTransaction();try{
+   ContentValues v=new ContentValues();v.put("id",id);v.put("start",j.optLong("start"));v.put("end",j.optLong("end"));v.put("diagnostics",diagnostics);d.insertOrThrow("archive",null,v);
+   d.delete("ride","id=?",new String[]{id});d.setTransactionSuccessful();
+  }finally{d.endTransaction();}
+ }
+ private boolean archived(String id){try(Cursor c=getReadableDatabase().rawQuery("SELECT 1 FROM archive WHERE id=?",new String[]{id})){return c.moveToFirst();}}
+ synchronized void deleteArchive(String id){
+  if(!archived(id))return;SQLiteDatabase d=getWritableDatabase();d.beginTransaction();try{d.delete("event","ride=?",new String[]{id});d.delete("archive","id=?",new String[]{id});d.setTransactionSuccessful();}finally{d.endTransaction();}
+ }
+ // Stream the journal to an explicitly requested local download rather than copying it into WebView storage.
+ void writeArchive(String id,Writer out)throws IOException,JSONException{
+  SQLiteDatabase d=getReadableDatabase();
+  try(Cursor c=d.rawQuery("SELECT start,end,diagnostics FROM archive WHERE id=?",new String[]{id})){
+   if(!c.moveToFirst())throw new IllegalStateException("No archived GPS");
+   JSONObject metadata=new JSONObject().put("schema",1).put("rideId",id).put("start",c.getLong(0)).put("end",c.getLong(1));
+   String header=metadata.toString();out.write(header.substring(0,header.length()-1));out.write(",\"processing\":");out.write(c.getString(2));out.write(",\"events\":[");
+  }
+  try(Cursor c=d.rawQuery("SELECT seq,kind,payload FROM event WHERE ride=? ORDER BY seq",new String[]{id})){
+   boolean first=true;while(c.moveToNext()){if(!first)out.write(",");first=false;
+    JSONObject event=new JSONObject().put("seq",c.getLong(0)).put("kind",c.getString(1)).put("payload",new JSONObject(c.getString(2)));out.write(event.toString());
+   }
+  }out.write("]}");
  }
 }
