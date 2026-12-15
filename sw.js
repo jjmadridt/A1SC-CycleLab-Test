@@ -1,5 +1,5 @@
 // Versioned, complete local app shell. Maps are optional and are not precached.
-const CACHE_NAME = "move-shell-v10";
+const CACHE_NAME = "move-shell-v11";
 const APP_ROOT = new URL("./", self.registration.scope);
 const SHELL = ["index.html", "manifest.webmanifest", "move-header-logo.png", "move-icon-192.png", "move-icon-512.png"];
 const shellURLs = SHELL.map(path => new URL(path, APP_ROOT).href);
