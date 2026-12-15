@@ -962,6 +962,8 @@ function renderHistory(){
  const rides=readRides();
  const list=$("historyList");
  const detail=$("rideDetail");
+ // Keep the single detail panel alive while rebuilding the ride list.
+ list.after(detail);
  list.replaceChildren();
  if(!rides.length){
   list.textContent=historyText("No finished rides saved yet. Start and finish a test ride to create one.","Aún no hay rodadas guardadas. Inicia y finaliza una rodada de prueba para crear una.");
@@ -971,6 +973,7 @@ function renderHistory(){
  rides.forEach(ride=>{
   const b=document.createElement("button");
   b.className="historyItem";
+  b.dataset.rideId=String(ride.id);
   const date=historyDate(ride.start);
   const dist=(ride.distanceM/1000*(units==="metric"?1:MPH)).toFixed(2);
   b.innerHTML='<strong></strong><br><small></small>';
@@ -983,6 +986,7 @@ function renderHistory(){
   b.onclick=()=>{
    selectedRideId=ride.id;
    renderHistoryDetail(ride);
+   detail.scrollIntoView({block:"start",behavior:"auto"});
   };
   list.appendChild(b);
  });
@@ -993,8 +997,15 @@ function renderHistory(){
 
 function renderHistoryDetail(ride){
  const detail=$("rideDetail");
+ const list=$("historyList");
+ const row=Array.from(list.querySelectorAll(".historyItem")).find(b=>b.dataset.rideId===String(ride.id));
+ if(row)list.insertBefore(detail,row);
+ else list.after(detail);
  detail.classList.remove("hidden");
  detail.replaceChildren();
+ const map=document.createElement("div");
+ map.innerHTML=routeSVG(ride.route);
+ detail.appendChild(map);
  const title=document.createElement("h2");
  title.textContent=historyDate(ride.start);
  detail.appendChild(title);
@@ -1025,9 +1036,6 @@ function renderHistoryDetail(ride){
    detail.appendChild(quality);
   }
  }
- const map=document.createElement("div");
- map.innerHTML=routeSVG(ride.route);
- detail.appendChild(map);
  const actions=document.createElement("div");
  actions.className="historyActions";
  const exportBtn=document.createElement("button");
